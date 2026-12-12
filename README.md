@@ -1,67 +1,81 @@
 # Pulsar Control for Linux
 
-A small Linux desktop application and CLI for the HATOR Pulsar Wireless mouse (USB IDs `258a:002e` and `258a:002f`). It uses Python's standard library for HID access and Tkinter for the GUI. The optional host-side macro listener requires `python-evdev`.
+A small Linux desktop application and CLI for the HATOR Pulsar Wireless mouse (USB IDs `258a:002e` and `258a:002f`). It uses Python's standard library for HID access and Tkinter for the GUI.
+
+Two host-side daemons work alongside it, and they are the only background processes involved:
+
+- **macrod**: the separate macro engine (Macrod project, C). It plays macros that are bound to mouse buttons.
+- **gesture daemon**: built into `pulsar.py` (`hator-pulsar gesture`). Hold a trigger key and swipe to run a command.
+
+> **Required for macros:** macro playback needs my own macro engine, **macrod** ([Macrod](https://github.com/DecimusMM/Macrod)), installed separately. Without it, everything else (DPI, polling, lighting, buttons, gestures) still works, but macros will not run. Build `macrod`, put it in `~/.local/bin`, and follow Macrod's `INSTALL.md` for the uinput and udev setup.
 
 > **Hardware note:** this is a reverse-engineered, community tool, not HATOR software. DPI/polling writes and the listed button encodings have supporting observations; several LED effects and parts of the button protocol are not vendor-certified. Test on your own device before relying on a setting.
 
+> **Disclaimer:** All files in this repository (except the unmodified vendor installer in `windows/`) were created and are provided by the project author, not by HATOR. This project is not affiliated with, endorsed by, or in any way associated with HATOR or the manufacturer of the device's controller.
+
 ## Highlights
 
-- Dark, keyboard-friendly desktop interface with DPI/polling, lighting, button mapping, and macro tabs.
+- Dark, keyboard-friendly desktop interface with DPI/polling, lighting, button mapping, macro, and gesture pages.
 - Profile backups created before profile writes, followed by a read-back check.
 - Preflight validation before writes, safer config/backup files, and clear warnings where the hardware cannot report its state.
 - CLI dry-run behavior remains the default for write commands; writes require `--write`.
-- Macro listener starts automatically with the GUI and is stopped when the GUI closes; the GUI can restart it after a permissions/dependency fix. Key events are not logged by default.
+- The GUI starts macrod and the gesture daemon when needed (unless they are already running). Both keep running after the GUI closes.
 
 ## Requirements
 
 - Linux with `hidraw` support and a compatible HATOR Pulsar device/receiver.
 - Python 3.
 - Tkinter (`tk` on Arch Linux).
-- Optional macros: `python-evdev` and user permissions to read suitable `/dev/input/event*` devices and write `/dev/uinput`.
+- Optional macros: the `macrod` binary (see [Macrod](https://github.com/DecimusMM/Macrod)) with access to `/dev/uinput` and the mouse's `/dev/input/event*` nodes.
+- Gestures need nothing extra: the daemon reads the mouse's hidraw nodes, which the udev rule below already grants.
 
 On Arch Linux:
 
 ```sh
 sudo pacman -S python tk
-# Required for host-side macros (the GUI otherwise reports that macros are unavailable):
-sudo pacman -S python-evdev
 ```
 
 Do not run the whole GUI as root as a permissions shortcut. Install the udev rule below, reconnect the mouse, or log out/in if the access ACL does not update.
 
+## Project layout
+
+- `src/` — Linux application (CLI, GUI, macrod client), launchers, udev rule, desktop entry, and `PKGBUILD`
+- `windows/` — unmodified vendor installer, redistributed with permission (see `windows/README.md`)
+- `docs/` — reverse-engineering and development notes
+
 ## Run from a checkout
 
 ```sh
-./hator-pulsar-gui
+./src/hator-pulsar-gui
 ```
 
 CLI examples:
 
 ```sh
-./hator-pulsar list
-./hator-pulsar info
-./hator-pulsar dump
-./hator-pulsar set-rate 1000       # dry run only
-./hator-pulsar --write set-rate 1000
+./src/hator-pulsar list
+./src/hator-pulsar info
+./src/hator-pulsar dump
+./src/hator-pulsar set-rate 1000       # dry run only
+./src/hator-pulsar --write set-rate 1000
 ```
 
 The command-line option order follows argparse: global options such as `--write` go before the subcommand.
 
 ## Arch package
 
-The `PKGBUILD` builds a local package. From the project directory:
+The `PKGBUILD` in `src/` builds a local package:
 
 ```sh
+cd src
 makepkg -si
 ```
-
-Before a public release, replace the placeholder project URL in `PKGBUILD`, select a license that the maintainer has the right to grant, replace `LICENSE` with that license's full text, and update the package's `license` field. No license grant or upstream URL was present in the supplied source files, so neither is silently invented here.
 
 The package installs these commands:
 
 - `hator-pulsar` — CLI
 - `hator-pulsar-gui` — desktop UI
-- `hator-pulsar-macros` — optional macro listener
+
+macrod is not part of this package. Install it from Macrod. The GUI looks for it on `$PATH`, in `~/.local/bin`, and in `/usr/lib/hator-pulsar/`.
 
 It also installs a desktop entry and `/usr/lib/udev/rules.d/70-hator-pulsar.rules`.
 
@@ -79,23 +93,26 @@ The mouse does not provide a verified read-back operation for its complete butto
 
 The controls intentionally expose speed only for effects with observed working ranges and colors only for Breathing and Flicker, based on the supplied hardware notes. Do not assume undocumented firmware fields behave like the vendor app.
 
-### Macros
+### Macros (macrod)
 
-Macros are host-side actions, not mouse firmware features. Map a button to `macro:NAME` and apply the button map. The GUI starts the listener automatically when it opens and stops it when it closes; use **Start / restart** in the Macros tab after fixing a dependency or permission issue. It needs `/dev/input` read access and `/dev/uinput` write access. The exact permissions depend on the distribution/session; avoid broadly granting input-injection access to untrusted users.
+Macros are host-side actions, not mouse firmware features. They are stored in `~/.config/macrod/macros.conf` and played by macrod. Each macro gets a trigger key (F13–F24). Map a button to `macro:NAME` on the Buttons page and apply: the mouse then sends that trigger key, and macrod plays the macro.
 
-Macro `exec` and `exec-wait` statements execute shell commands as your logged-in user. Only run macro definitions you trust. The `--all` listener option can observe key events from every selected keyboard-capable device and should be used cautiously. Event names are not logged unless `--verbose` is passed.
+When the GUI opens it starts macrod, unless macrod is already running (for example, as the `macrod.service` systemd user service). **Start / restart** on the Macros page relaunches it after a permission fix. macrod keeps running after the GUI closes. Its log is `~/.config/macrod/macrod.log`. For the script syntax, see the macrod documentation in Macrod.
 
-Macro scripts support one step per line:
+On first start, any old `~/.config/pulsar-linux/macros.json` is imported into `macros.conf` once, and the old file is renamed to `macros.json.migrated`.
 
-```text
-key ctrl+shift+esc
-down shift
-up shift
-type Hello
-wait 100
+Macro `exec` steps run shell commands as your logged-in user. Only use macro definitions you trust.
+
+### Gestures
+
+Gestures are host-side too, and they are read-only on the mouse. Assign the trigger key (for example `key:f24`) to a button, then hold that button and swipe left or right to run the configured command, such as switching workspaces. Configure gestures on the GUI's Gestures page or from the CLI:
+
+```sh
+./src/hator-pulsar gesture run --debug      # foreground, prints what it sees
+./src/hator-pulsar gesture status|reload|stop
 ```
 
-Blank lines and whole-line comments starting with `#` are ignored. `wait` is limited to 600,000 ms per step and scripts to 1,000 lines / 64,000 characters.
+The daemon reads the mouse's keyboard and mouse hidraw interfaces without grabbing them, so the cursor and the key still work normally. If gestures are enabled, the GUI starts the daemon when it opens.
 
 ## User data and backups
 
@@ -104,18 +121,8 @@ All local state is kept under `~/.config/pulsar-linux/`:
 - `backup-*.bin` — raw profile reports before writes
 - `buttons-pN.json` — last locally remembered button matrix for profile N
 - `buttons-backup-*.json` — previous locally remembered map before a changed map is written
-- `macros.json` — macro definitions
-- `macro-listener.log` — listener diagnostics from automatic GUI startup or a manual restart
+- `gesture.json`, `gesture.log`, `gesture.pid` — gesture daemon config, log, and pid file
+
+macrod keeps its own state in `~/.config/macrod/` (`macros.conf`, `macrod.log`).
 
 The tool does not upload configuration or mouse data.
-
-## Tests
-
-Tests do not open a device or send HID reports:
-
-```sh
-python -m unittest discover -s tests -v
-python -m py_compile pulsar.py pulsar_gui.py pulsar_macros.py
-```
-
-`packaging/emu_enc.py` is a developer-only reverse-engineering helper; it requires the original vendor executable plus `pefile` and Unicorn and is not installed by the package.

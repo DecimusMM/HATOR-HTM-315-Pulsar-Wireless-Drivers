@@ -4,6 +4,8 @@ pulsar_gui.py - tkinter front end for pulsar.py (HATOR Pulsar Wireless, 258a:002
 
 Needs only the Arch package `tk` (python's tkinter). All device access goes through pulsar.py.
 
+The Gestures page is host-side only (a background daemon in pulsar.py, `pulsar.py gesture`); it never writes to the mouse.
+
 Design: `Session` holds all logic (no GUI imports) so it can be unit-tested without a display;
 `App` is a thin tkinter layer. Every write is a read-modify-write of the 146-byte profile block, preceded
 by a backup under ~/.config/pulsar-linux/, exactly like the CLI. Only fields you actually changed are touched.
@@ -11,7 +13,7 @@ by a backup under ~/.config/pulsar-linux/, exactly like the CLI. Only fields you
 import os, struct, sys, time
 
 import pulsar as P
-import pulsar_macros as M
+import macrod_client as M
 
 MAX_UI_STAGES = 7          # Cfg.ini lists 7 DPI stages for this model (the block has room for 8)
 
@@ -45,17 +47,19 @@ def button_text(v, macros=None):
 def button_choices(macros=None):
     return (["left", "right", "middle", "back", "forward", "scroll-up", "scroll-down", "double-click", "triple-click",
              "dpi-up", "dpi-loop", "disable"] +
-            ["macro:" + n for n in sorted(macros or {})] +
-            ["key:ctrl+c", "key:ctrl+v", "key:ctrl+shift+esc", "raw:41000000"])
+            ["macro:" + n for n in sorted(n for n, m in (macros or {}).items() if m["trigger"] != "none")] +
+            ["key:ctrl+c", "key:ctrl+v", "key:ctrl+shift+esc","key:f24", "raw:41000000"])
 
 
 def parse_button_ui(text, macros):
-    """parse_button() plus `macro:NAME` (sent to the mouse as the macro's trigger key; pulsar_macros.py daemon runs it)."""
+    """parse_button() plus `macro:NAME` (sent to the mouse as the macro's trigger key; the macrod daemon runs it)."""
     t = text.strip()
     if t.lower().startswith("macro:"):
         name = t[6:]
         if name not in macros:
             raise ValueError(f"unknown macro '{name}'")
+        if macros[name]["trigger"] == "none":
+            raise ValueError(f"macro '{name}' has no trigger key (it is API-only)")
         try:
             return P.parse_button("key:" + macros[name]["trigger"])
         except Exception as e:
@@ -212,7 +216,6 @@ def parse_rgb(text):
 def run_gui(argv=None):
     """Launch the desktop UI. No external Python packages are needed for the core GUI."""
     import re
-    import subprocess
     import tkinter as tk
     import tkinter.font as tkfont
     from tkinter import ttk, messagebox, colorchooser
@@ -233,7 +236,7 @@ def run_gui(argv=None):
         "warn": "#f2b84b",
         "ok": "#62d3a0",
     }
-    PAGES = [("dpi", "DPI & polling"), ("led", "Lighting"), ("btn", "Buttons"), ("mac", "Macros")]
+    PAGES = [("dpi", "DPI & polling"), ("led", "Lighting"), ("btn", "Buttons"), ("mac", "Macros"), ("ges", "Gestures")]
 
     class App(tk.Tk):
         def __init__(self):
@@ -247,18 +250,22 @@ def run_gui(argv=None):
             self.s = None
             self.dirty = False
             self.loading = False
-            self.macro_proc = None
-            self.macro_log = None
             self._closing = False
 
             self.status = tk.StringVar(value="Changes are staged until you apply them.")
             self.device_status = tk.StringVar(value="Connecting to mouse…")
-            self.listener_status = tk.StringVar(value="Listener stopped")
+            self.listener_status = tk.StringVar(value="Checking macrod…")
+            try:
+                if M.migrate_old():
+                    self.status.set("Imported your old macros into ~/.config/macrod/macros.conf")
+            except Exception:
+                pass
             self._build_shell()
             self.build_dpi()
             self.build_led()
             self.build_btn()
             self.build_macros()
+            self.build_gestures()
             self._watch_settings()
             self.show_page("dpi")
             self.bind("<Control-s>", lambda _e: self.apply())
@@ -268,10 +275,10 @@ def run_gui(argv=None):
                 dev = P.Pulsar.open(None)
                 self.s = Session(dev)
                 self.reload(force=True)
-                # Host-side macros are part of the desktop app experience: start the
-                # listener automatically after the mouse/profile have loaded. Keep the
-                # Start/Restart control available for permission fixes and recovery.
+                # macrod is a separate daemon (also used by other devices). Start it only if nothing
+                # else (e.g. the systemd user service) already did.
                 self.after(350, self.start_listener)
+                self.after(700, self.gesture_boot)
             except (Exception, SystemExit) as e:
                 messagebox.showerror(
                     "Mouse not available",
@@ -801,7 +808,7 @@ def run_gui(argv=None):
 
         # ------------------------------------------------------------ Macros page
         def build_macros(self):
-            f = self.mk_page("mac", "Macros", "Macros run on Linux. The listener starts with this app and stops when it closes.")
+            f = self.mk_page("mac", "Macros", "Macros are played by macrod, a background daemon that keeps running after this window closes.")
             self.t_mac = f
             layout = ttk.Frame(f)
             layout.pack(fill="both", expand=True)
@@ -847,16 +854,16 @@ def run_gui(argv=None):
             editor.columnconfigure(1, weight=1)
             editor.rowconfigure(4, weight=1)
 
-            outer, listener = self.mk_card(layout, "Listener", pad=14)
+            outer, listener = self.mk_card(layout, "macrod (macro engine)", pad=14)
             outer.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(16, 0))
             lrow = ttk.Frame(listener, style="Card.TFrame")
             lrow.pack(fill="x")
             ttk.Label(lrow, textvariable=self.listener_status, style="Muted.TLabel").pack(side="left", fill="x", expand=True)
-            ttk.Button(lrow, text="Start / restart", command=self.start_listener).pack(side="left", padx=(8, 0))
+            ttk.Button(lrow, text="Start / restart", command=lambda: self.start_listener(restart=True)).pack(side="left", padx=(8, 0))
             ttk.Button(lrow, text="Stop", command=self.stop_listener).pack(side="left", padx=(8, 0))
             help_lbl = ttk.Label(listener, text=("Script commands: key ctrl+shift+esc · down shift · up shift · type Hello · wait 100 (ms).  "
                                                  "Assign a macro on the Buttons page as macro:NAME, then apply. "
-                                                 "Needs python-evdev and input/uinput access. exec runs shell commands as you, so only use trusted macros."),
+                                                 "Needs the macrod binary and input/uinput access (see README). exec runs shell commands as you, so only use trusted macros."),
                                  style="Muted.TLabel", wraplength=600, justify="left")
             help_lbl.pack(anchor="w", pady=(10, 0))
             listener.bind("<Configure>", lambda e: help_lbl.configure(wraplength=max(240, e.width - 8)))
@@ -913,7 +920,8 @@ def run_gui(argv=None):
                 if not re.fullmatch(r"[A-Za-z0-9_-]{1,48}", name):
                     raise ValueError("Use a macro name with 1–48 letters, numbers, underscores, or hyphens.")
                 script = self.m_text.get("1.0", "end").strip()
-                M.parse_script(script)
+                if not script:
+                    raise ValueError("The macro is empty.")
                 macros = M.load()
                 old = macros.get(name)
                 trigger = old["trigger"] if old else M.free_trigger(macros)
@@ -922,11 +930,12 @@ def run_gui(argv=None):
                     raise ValueError("Repeat count must be between 1 and 9999.")
                 macros[name] = {"trigger": trigger, "script": script, "repeat": repeat,
                                 "hold": bool(self.m_hold.get())}
-                M.save(macros)
+                note = M.save_checked(macros, name)
             except Exception as e:
                 return self.err(e)
             self.macro_refresh(select=name)
-            self.status.set(f"Macro ‘{name}’ saved locally. Map it on the Buttons page and apply the mapping.")
+            self.status.set(f"Macro ‘{name}’ {note}. Map it on the Buttons page and apply the mapping.")
+            self._poll_listener()
 
         def macro_delete(self):
             selection = self.m_list.curselection()
@@ -937,69 +946,192 @@ def run_gui(argv=None):
                 return
             macros = M.load()
             macros.pop(name, None)
-            M.save(macros)
+            try:
+                M.save_checked(macros)
+            except Exception as e:
+                return self.err(e)
             self.macro_refresh()
             self.macro_new()
 
-        def start_listener(self):
-            if self.macro_proc and self.macro_proc.poll() is None:
-                self.listener_status.set("Listener is running")
-                return
+        # ------------------------------------------------------------ Gestures page
+        def build_gestures(self):
+            f = self.mk_page("ges", "Gestures", "Hold a mouse button and swipe sideways to run a command (host-side, saved with its own button).")
+            cfg = P.load_gesture_config()
+            self.g_enabled = tk.BooleanVar(value=cfg["enabled"])
+            self.g_trigger = tk.StringVar(value=cfg["trigger"])
+            self.g_thr = tk.IntVar(value=cfg["threshold"])
+            self.g_repeat = tk.BooleanVar(value=cfg["repeat"])
+            self.g_invert = tk.BooleanVar(value=cfg["invert"])
+            self.g_left = tk.StringVar(value=cfg["left_cmd"])
+            self.g_right = tk.StringVar(value=cfg["right_cmd"])
+            self.g_status = tk.StringVar(value="Checking…")
+            self.g_assigned = tk.StringVar(value="")
+
+            outer, g = self.mk_card(f, "Swipe gesture")
+            outer.grid(row=0, column=0, sticky="new")
+            ttk.Checkbutton(g, text="Enable gestures (keep the daemon running)", variable=self.g_enabled).grid(
+                row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
+            ttk.Label(g, text="Trigger key", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=7)
+            ttk.Combobox(g, textvariable=self.g_trigger, state="readonly", width=6,
+                         values=[f"f{i}" for i in range(13, 25)]).grid(row=1, column=1, sticky="w", padx=(18, 0), pady=7)
+            ttk.Label(g, textvariable=self.g_assigned, style="Muted.TLabel", wraplength=360, justify="left").grid(
+                row=1, column=2, sticky="w", padx=(14, 0))
+            ttk.Label(g, text="Swipe distance", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=7)
+            row = ttk.Frame(g, style="Card.TFrame")
+            row.grid(row=2, column=1, columnspan=2, sticky="w", padx=(18, 0), pady=7)
+            self.w_gthr = ttk.Scale(row, from_=P.GESTURE_MIN, to=1000, orient="horizontal", length=240,
+                                    style="Card.Horizontal.TScale", command=self._gthr_moved)
+            self.w_gthr.set(cfg["threshold"])
+            self.w_gthr.pack(side="left")
+            ttk.Label(row, textvariable=self.g_thr, style="Card.TLabel", width=5, anchor="e").pack(side="left", padx=(10, 0))
+            ttk.Label(g, text="Raw sensor counts, so it scales with DPI. Lower = more sensitive.",
+                      style="Muted.TLabel").grid(row=3, column=1, columnspan=2, sticky="w", padx=(18, 0))
+            opts = ttk.Frame(g, style="Card.TFrame")
+            opts.grid(row=4, column=1, columnspan=2, sticky="w", padx=(18, 0), pady=(10, 0))
+            ttk.Checkbutton(opts, text="Keep switching while held", variable=self.g_repeat).pack(side="left")
+            ttk.Checkbutton(opts, text="Swap left and right", variable=self.g_invert).pack(side="left", padx=(22, 0))
+
+            outer, c = self.mk_card(f, "Commands", "Run directly, without a shell; quote arguments that contain spaces.")
+            outer.grid(row=1, column=0, sticky="new", pady=(14, 0))
+            ttk.Label(c, text="Swipe left", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=6)
+            ttk.Entry(c, textvariable=self.g_left, width=46, font=self.mono(10)).grid(row=0, column=1, sticky="ew", padx=(18, 0), pady=6)
+            ttk.Label(c, text="Swipe right", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=6)
+            ttk.Entry(c, textvariable=self.g_right, width=46, font=self.mono(10)).grid(row=1, column=1, sticky="ew", padx=(18, 0), pady=6)
+            ttk.Label(c, text="Defaults: previous existing workspace / next workspace (created if empty), Lua syntax. Test in a terminal first.",
+                      style="Muted.TLabel").grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
+            c.columnconfigure(1, weight=1)
+
+            bar = ttk.Frame(f)
+            bar.grid(row=2, column=0, sticky="ew", pady=(14, 0))
+            ttk.Button(bar, text="Save and apply", style="Accent.TButton", command=self.gesture_apply).pack(side="right")
+            ttk.Button(bar, text="Stop", command=self.gesture_stop).pack(side="right", padx=(0, 10))
+            ttk.Label(bar, textvariable=self.g_status, style="PageSub.TLabel").pack(side="left", fill="x", expand=True)
+            ttk.Label(f, text="The daemon keeps running after this window closes. Don't reuse a macro's trigger key.",
+                      style="PageSub.TLabel").grid(row=3, column=0, sticky="w", pady=(8, 0))
+            f.columnconfigure(0, weight=1)
+            self.g_trigger.trace_add("write", lambda *_: self._poll_gesture(reschedule=False))
+
+        def _gthr_moved(self, value):
+            self.g_thr.set(int(round(float(value) / 10.0)) * 10)
+
+        def _gesture_cfg(self):
+            return P.validate_gesture_config({
+                "enabled": bool(self.g_enabled.get()), "trigger": self.g_trigger.get(),
+                "threshold": int(self.g_thr.get()), "repeat": bool(self.g_repeat.get()),
+                "invert": bool(self.g_invert.get()), "left_cmd": self.g_left.get().strip(),
+                "right_cmd": self.g_right.get().strip()})
+
+        def gesture_boot(self):
+            """Like macrod: bring the daemon up at GUI start if the user asked for it."""
             try:
-                # Avoid spawning a listener that is guaranteed to exit when the
-                # optional python-evdev dependency is missing. This is non-fatal for
-                # normal DPI/lighting/button configuration.
-                try:
-                    import importlib.util
-                    evdev_available = importlib.util.find_spec("evdev") is not None
-                except (ImportError, ValueError):
-                    evdev_available = False
-                if not evdev_available:
-                    self.listener_status.set("Macros unavailable · install python-evdev")
-                    return
-                log_dir = os.path.dirname(M.CFG)
-                os.makedirs(log_dir, exist_ok=True)
-                if self.macro_log:
-                    self.macro_log.close()
-                self.macro_log = open(os.path.join(log_dir, "macro-listener.log"), "a", encoding="utf-8")
-                script_path = os.path.abspath(M.__file__)
-                self.macro_proc = subprocess.Popen([sys.executable, script_path], stdin=subprocess.DEVNULL,
-                                                   stdout=self.macro_log, stderr=subprocess.STDOUT,
-                                                   start_new_session=True, close_fds=True)
-                self.listener_status.set("Starting listener… log: ~/.config/pulsar-linux/macro-listener.log")
-                self.after(750, self._poll_listener)
+                if P.load_gesture_config()["enabled"] and P.gesture_pid() is None:
+                    P.gesture_start_detached()
             except Exception as e:
-                self.err(e)
+                self.g_status.set(f"Daemon unavailable · {e}")
+            self._poll_gesture()
+
+        def gesture_apply(self):
+            try:
+                cfg = self._gesture_cfg()
+                if not cfg["left_cmd"] or not cfg["right_cmd"]:
+                    raise ValueError("Both swipe commands need a value.")
+                P.save_gesture_config(cfg)
+                running = P.gesture_pid() is not None
+                if cfg["enabled"]:
+                    if running:
+                        P.gesture_signal("SIGHUP")
+                        note = "saved, daemon reloaded"
+                    elif P.gesture_start_detached() is None:
+                        raise RuntimeError("daemon exited right away: see ~/.config/pulsar-linux/gesture.log")
+                    else:
+                        note = "saved, daemon started"
+                else:
+                    if running:
+                        P.gesture_signal("SIGTERM")
+                    note = "saved, gestures disabled"
+            except Exception as e:
+                return self.err(e)
+            self.status.set("Gestures: " + note)
+            self.after(400, self._poll_gesture)
+
+        def gesture_stop(self):
+            P.gesture_signal("SIGTERM")
+            self.g_enabled.set(False)
+            try:
+                P.save_gesture_config(self._gesture_cfg())      # so it does not come back on the next GUI start
+            except Exception:
+                pass
+            self.after(400, self._poll_gesture)
+
+        def _poll_gesture(self, reschedule=True):
+            if self._closing:
+                return
+            pid = P.gesture_pid()
+            self.g_status.set(f"Daemon running (pid {pid})" if pid else
+                              "Daemon not running · log: ~/.config/pulsar-linux/gesture.log")
+            trig = self.g_trigger.get()
+            slots = [SLOT_LABELS.get(s, f"Slot {s}") for s, v in getattr(self, "btn_vars", {}).items()
+                     if v.get().strip().lower() == "key:" + trig]
+            if slots:
+                self.g_assigned.set("Assigned to: " + ", ".join(slots))
+            else:
+                self.g_assigned.set(f"Not assigned to any button yet: pick key:{trig} on the Buttons page and apply.")
+            try:
+                clash = [n for n, m in M.load().items() if m.get("trigger") == trig]
+            except Exception:
+                clash = []
+            if clash:
+                self.g_assigned.set(self.g_assigned.get() + f"  ⚠ also the trigger of macro {', '.join(clash)}")
+            if reschedule:
+                job = getattr(self, "_gpoll_job", None)
+                if job:
+                    try:
+                        self.after_cancel(job)
+                    except Exception:
+                        pass
+                self._gpoll_job = self.after(2000, self._poll_gesture)
+
+        def start_listener(self, restart=False):
+            """Make sure macrod is running. restart=True quits it first and launches a fresh one."""
+            try:
+                if restart and M.daemon_running():
+                    M.daemon_quit()
+                    for _ in range(20):
+                        if not M.daemon_running():
+                            break
+                        time.sleep(0.1)
+                if not M.daemon_running():
+                    M.start_daemon()
+                    self.listener_status.set("Starting macrod…")
+                    self._schedule_poll(750)
+                    return
+            except Exception as e:
+                self.listener_status.set(f"macrod unavailable · {e}")
+                return
+            self._poll_listener()
+
+        def _schedule_poll(self, ms):
+            job = getattr(self, "_poll_job", None)
+            if job:
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    pass
+            self._poll_job = self.after(ms, self._poll_listener)
 
         def _poll_listener(self):
             if self._closing:
                 return
-            if self.macro_proc and self.macro_proc.poll() is None:
-                self.listener_status.set("Listener is running · diagnostics in macro-listener.log")
-                self.after(1500, self._poll_listener)
+            n = M.daemon_macro_count()
+            if n is None:
+                self.listener_status.set("macrod is not running · log: ~/.config/macrod/macrod.log")
             else:
-                code = self.macro_proc.poll() if self.macro_proc else None
-                self.listener_status.set(f"Listener stopped (exit {code}); check macro-listener.log")
-                self._close_listener_log()
-
-        def _close_listener_log(self):
-            if self.macro_log:
-                try:
-                    self.macro_log.close()
-                except OSError:
-                    pass
-                self.macro_log = None
+                self.listener_status.set(f"macrod is running · {n} macro(s) loaded")
+            self._schedule_poll(2000)
 
         def stop_listener(self):
-            if self.macro_proc and self.macro_proc.poll() is None:
-                self.macro_proc.terminate()
-                try:
-                    self.macro_proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    self.macro_proc.kill()
-                    self.macro_proc.wait(timeout=2)
-            self._close_listener_log()
-            self.listener_status.set("Listener stopped")
+            M.daemon_quit()
+            self.listener_status.set("macrod stopped")
 
         # ------------------------------------------------------------ device I/O
         def reload(self, force=False):
@@ -1094,11 +1226,7 @@ def run_gui(argv=None):
                 messagebox.showinfo("Settings applied", result, parent=self)
 
         def close(self):
-            self._closing = True
-            try:
-                self.stop_listener()
-            except Exception:
-                pass
+            self._closing = True        # macrod keeps running on purpose: other programs use it too
             if self.s is not None:
                 try:
                     self.s.dev.close()

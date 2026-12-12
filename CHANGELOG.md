@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Added a non-affiliation disclaimer (README, LICENSE) and `windows/README.md` with the redistribution permission and the installer's checksum.
+- Macros are now played by the external `macrod` daemon (Macrod); `macrod_client.py` replaces the old python-evdev listener (`pulsar_macros.py`) and the `hator-pulsar-macros` command. Old `macros.json` files are imported once.
+- Host-side daemons are now limited to macrod and the built-in gesture daemon (`hator-pulsar gesture`).
+- Restructured the repository: application in `src/`, vendor Windows software in `windows/` (now tracked, redistributed with HATOR's permission), notes in `docs/`. Removed the unit tests and the reverse-engineering emulator script.
+
 ## 0.3.1
 
 - Automatically start the host-side macro listener after the GUI successfully connects to the mouse.

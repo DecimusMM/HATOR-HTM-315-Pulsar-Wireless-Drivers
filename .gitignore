@@ -1,7 +1,8 @@
 __pycache__/
 *.py[cod]
-*.pkg.tar.zst
-src/
-pkg/
 *.egg-info/
-Win/
+
+# makepkg build output (PKGBUILD lives in src/)
+*.pkg.tar.zst
+/src/src/
+/src/pkg/

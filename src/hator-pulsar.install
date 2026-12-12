@@ -6,7 +6,8 @@ post_install() {
   cat <<'MSG'
 Pulsar Control installed.
 If the mouse is not detected, reconnect it or log out and back in so the uaccess ACL applies.
-The macro listener is optional and requires python-evdev plus separate access to /dev/input and /dev/uinput.
+Gestures: built in (hator-pulsar gesture), enable them on the GUI's Gestures page.
+Macros: played by macrod (separate install, see Macrod's INSTALL.md); the GUI starts it if needed.
 MSG
 }
 

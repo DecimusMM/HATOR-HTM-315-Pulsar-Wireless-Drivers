@@ -23,6 +23,12 @@ Writes are refused if the block doesn't carry the expected markers.
     ./pulsar.py watch [--seconds N]      read-only: print live input reports from every node of the device, decoding the
                                          vendor event report (ID 7: USB/battery mode, polling rate, DPI stage)
 
+  Gestures (host-side, read-only on the mouse; hold a trigger key and swipe -> run a command):
+    ./pulsar.py gesture [run]            run the daemon in the foreground (config: ~/.config/pulsar-linux/gesture.json)
+    ./pulsar.py gesture stop|reload|status
+      options for run: --threshold PX  --repeat  --debug
+    Assign the trigger key to a mouse button first: ./pulsar.py --write set-button 6 key:f24
+
   LED (effect layout recovered from OemDrv.exe 0x4198d0; hardware-untested):
     ./pulsar.py leds                     list effects and show the current one
     ./pulsar.py set-led EFFECT [--speed N] [--brightness N] [--color RRGGBB ...] [--direction 0|1]
@@ -692,7 +698,7 @@ def cmd_watch(a):
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
         except PermissionError:
-            sys.exit(f"permission denied on {path}: install 99-hator-pulsar.rules or run with sudo")
+            sys.exit(f"permission denied on {path}: install 70-hator-pulsar.rules or run with sudo")
         fds[os.path.basename(path)] = fd
         cols = parse_descriptor(hid_report_descriptor(fd))
         print(f"{path}: " + "; ".join(f"page {c['page']:#06x} usage {c['usage']:#x} inputs={ {k: v for k, v in c['inputs'].items()} }"
@@ -704,6 +710,326 @@ def cmd_watch(a):
     except KeyboardInterrupt:
         n = -1
     print("done." if n < 0 else f"done, {n} report(s).")
+
+
+
+# ---------------------------------------------------------------- gestures (hold trigger key + swipe -> command)
+# The firmware cannot send "key + motion", so this is host-side: the mouse sends the trigger key (assign `key:f24` to
+# a button) and this reads, via hidraw and read-only, the keyboard interface (trigger key held?) and the plain mouse
+# interface (X motion, decode_mouse above). Nothing is grabbed, so the cursor still moves and the key still reaches
+# the compositor (F24 is harmless there).
+GESTURE_DEFAULTS = {
+    "enabled": False,        # GUI: keep the daemon running (started with the GUI / by the toggle)
+    "trigger": "f24",        # any name from KEYS
+    "threshold": 150,        # counts of X motion (raw sensor units) needed for one swipe
+    "repeat": False,         # False: one switch per press. True: keep switching every `threshold` while held
+    "invert": False,         # swap the two directions
+    # Hyprland's Lua config: `hyprctl dispatch` takes a Lua expression (it wraps it as hl.dispatch(<expr>)).
+    "left_cmd": """hyprctl dispatch 'hl.dsp.focus({ workspace = "e-1" })'""",    # previous existing workspace
+    "right_cmd": """hyprctl dispatch 'hl.dsp.focus({ workspace = "+1" })'""",   # next workspace (created if empty)
+}
+OLD_GESTURE_CMDS = {"hyprctl dispatch workspace e-1": "left_cmd", "hyprctl dispatch workspace +1": "right_cmd"}
+GESTURE_MIN, GESTURE_MAX = 20, 2000
+
+
+def gesture_dir():
+    return os.path.expanduser("~/.config/pulsar-linux")
+
+
+def gesture_config_path():
+    return os.path.join(gesture_dir(), "gesture.json")
+
+
+def gesture_pid_path():
+    return os.path.join(gesture_dir(), "gesture.pid")
+
+
+def gesture_log_path():
+    return os.path.join(gesture_dir(), "gesture.log")
+
+
+def validate_gesture_config(cfg):
+    """Return a cleaned copy of cfg (defaults filled in); raise ValueError on bad values."""
+    import shlex
+    out = dict(GESTURE_DEFAULTS)
+    out.update({k: v for k, v in cfg.items() if k in GESTURE_DEFAULTS})
+    for k in ("enabled", "repeat", "invert"):
+        if not isinstance(out[k], bool):
+            raise ValueError(f"{k} must be true or false")
+    if str(out["trigger"]).lower() not in KEYS:
+        raise ValueError(f"unknown trigger key '{out['trigger']}'")
+    out["trigger"] = str(out["trigger"]).lower()
+    try:
+        out["threshold"] = int(out["threshold"])
+    except (TypeError, ValueError):
+        raise ValueError("threshold must be a whole number")
+    if not GESTURE_MIN <= out["threshold"] <= GESTURE_MAX:
+        raise ValueError(f"threshold must be {GESTURE_MIN}..{GESTURE_MAX}")
+    for k in ("left_cmd", "right_cmd"):
+        if not isinstance(out[k], str):
+            raise ValueError(f"{k} must be a string")
+        try:
+            shlex.split(out[k])
+        except ValueError as e:
+            raise ValueError(f"{k}: {e}")
+    return out
+
+
+def load_gesture_config():
+    import json
+    try:
+        with open(gesture_config_path(), encoding="utf-8") as f:
+            raw = json.load(f)
+        for k in ("left_cmd", "right_cmd"):          # migrate the pre-Lua defaults that earlier versions saved
+            if OLD_GESTURE_CMDS.get(raw.get(k)) == k:
+                raw[k] = GESTURE_DEFAULTS[k]
+        return validate_gesture_config(raw)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return dict(GESTURE_DEFAULTS)
+
+
+def save_gesture_config(cfg):
+    cfg = validate_gesture_config(cfg)
+    _atomic_json(gesture_config_path(), cfg)
+    return cfg
+
+
+class GestureEngine:
+    """Pure state machine: feed key state and X motion, get back -1 / +1 when a swipe completes."""
+
+    def __init__(self, threshold=150, repeat=False):
+        self.threshold, self.repeat = threshold, repeat
+        self.held = self.fired = False
+        self.acc = 0
+
+    def key(self, down):
+        if down and not self.held:
+            self.held, self.fired, self.acc = True, False, 0
+        elif not down:
+            self.held = False
+
+    def motion(self, dx):
+        if not self.held or (self.fired and not self.repeat):
+            return 0
+        self.acc += dx
+        if abs(self.acc) < self.threshold:
+            return 0
+        d = 1 if self.acc > 0 else -1
+        self.acc = 0
+        self.fired = True
+        return d
+
+
+def kbd_usages(rep, kbd_ids):
+    """Set of key usages held in a keyboard report (8-byte boot layout or 7-byte [mods, k1..k6], optionally behind a report ID).
+    Returns None for layouts this does not understand (e.g. NKRO bitmaps) so callers can say so instead of guessing."""
+    if kbd_ids != {0}:
+        if not rep or rep[0] not in kbd_ids:
+            return None
+        rep = rep[1:]
+    if len(rep) == 8:                    # [mods, reserved, k1..k6]  (boot keyboard)
+        keys = rep[2:]
+    elif len(rep) == 7:                  # [mods, k1..k6]  (seen on the Pulsar: 01 | 00 73 00 00 00 00 00)
+        keys = rep[1:]
+    else:
+        return None
+    return set(keys) - {0}
+
+
+def open_gesture_nodes(node=None):
+    """{fd: (path, keyboard report ids, mouse report ids)} for every hidraw node with a keyboard or mouse collection."""
+    roles = {}
+    for path, _ in ([(node, 0)] if node else sysfs_nodes()):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+        except PermissionError:
+            sys.exit(f"permission denied on {path}: install 70-hator-pulsar.rules or run with sudo")
+        except OSError:
+            continue
+        try:
+            cols = parse_descriptor(hid_report_descriptor(fd))
+        except (OSError, ValueError, IndexError, struct.error):
+            os.close(fd)
+            continue
+        kbd, mouse = set(), set()
+        for c in cols:
+            if c["page"] == 1 and c["usage"] == 6:
+                kbd |= set(c["inputs"])
+            elif c["page"] == 1 and c["usage"] == 2:
+                mouse |= set(c["inputs"])
+        if kbd or mouse:
+            roles[fd] = (path, kbd, mouse)
+        else:
+            os.close(fd)
+    return roles
+
+
+def gesture_pid():
+    """PID of a running gesture daemon (from the pid file), or None."""
+    try:
+        pid = int(open(gesture_pid_path()).read().strip())
+        cmd = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+    except (OSError, ValueError):
+        return None
+    return pid if any(b"pulsar" in x for x in cmd) and b"gesture" in cmd else None
+
+
+def gesture_start_detached():
+    """Start the daemon in the background (used by the GUI). Returns the pid or None."""
+    import subprocess
+    os.makedirs(gesture_dir(), mode=0o700, exist_ok=True)
+    log = open(gesture_log_path(), "ab")
+    proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), "gesture", "run"],
+                            stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    for _ in range(30):                          # wait for the pid file / early exit
+        time.sleep(0.1)
+        if proc.poll() is not None:
+            return None
+        if gesture_pid() == proc.pid:
+            return proc.pid
+    return proc.pid
+
+
+def gesture_signal(sig):
+    import signal
+    pid = gesture_pid()
+    if pid is None:
+        return False
+    os.kill(pid, getattr(signal, sig))
+    return True
+
+
+def run_gesture(node=None, override=None, debug=False, out=print):
+    import select, shlex, signal, subprocess, atexit
+    if gesture_pid() not in (None, os.getpid()):
+        sys.exit(f"gesture daemon already running (pid {gesture_pid()}); use `gesture stop` first")
+    os.makedirs(gesture_dir(), mode=0o700, exist_ok=True)
+    with open(gesture_pid_path(), "w") as f:
+        f.write(str(os.getpid()))
+    atexit.register(lambda: os.path.exists(gesture_pid_path()) and gesture_gone(os.getpid()))
+    flags = {"reload": True, "stop": False}
+    signal.signal(signal.SIGHUP, lambda *_: flags.__setitem__("reload", True))
+    for s in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(s, lambda *_: flags.__setitem__("stop", True))
+
+    roles, eng, cfg, trig, procs = {}, GestureEngine(), None, None, []
+    warned = False
+    last_scan = 0.0
+    out("gesture daemon started (pid %d)" % os.getpid())
+    while not flags["stop"]:
+        procs = [q for q in procs if q.poll() is None]     # reap finished commands (no SIGCHLD tricks: they would be inherited)
+        if flags["reload"]:
+            flags["reload"] = False
+            cfg = load_gesture_config()
+            cfg.update(override or {})
+            cfg = validate_gesture_config(cfg)
+            trig = KEYS[cfg["trigger"]]
+            eng.threshold, eng.repeat = cfg["threshold"], cfg["repeat"]
+            out(f"config: trigger={cfg['trigger']} threshold={cfg['threshold']} repeat={cfg['repeat']} invert={cfg['invert']}")
+        if not roles:                                     # (re)scan until the mouse shows up
+            if time.monotonic() - last_scan >= 2.0:
+                last_scan = time.monotonic()
+                roles = open_gesture_nodes(node)
+                if roles:
+                    for path, kbd, mouse in roles.values():
+                        out(f"  {path}: keyboard ids={sorted(kbd) or '-'} mouse ids={sorted(mouse) or '-'}")
+                    if not any(k for _, k, _ in roles.values()):
+                        out("  warning: no keyboard interface found; the trigger key cannot be seen")
+            if not roles:
+                time.sleep(0.3)
+                continue
+        try:
+            ready = select.select(list(roles), [], [], 0.5)[0]
+        except InterruptedError:
+            continue
+        for fd in ready:
+            path, kbd, mouse = roles[fd]
+            try:
+                rep = os.read(fd, 256)
+            except BlockingIOError:
+                continue
+            except OSError as e:
+                out(f"{path}: {e}; rescanning")
+                for x in list(roles):
+                    try:
+                        os.close(x)
+                    except OSError:
+                        pass
+                roles = {}
+                eng.key(False)
+                break
+            if not rep:
+                continue
+            is_kbd = bool(kbd) and ((kbd == {0} and not mouse) or (kbd != {0} and rep[0] in kbd))
+            if is_kbd:
+                keys = kbd_usages(rep, kbd)
+                if keys is None:
+                    if not warned:
+                        warned = True
+                        out(f"  warning: keyboard report layout not understood (len {len(rep)}): {rep.hex(' ')}")
+                    continue
+                if debug:
+                    out(f"  kbd {path}: {rep.hex(' ')}")
+                eng.key(trig in keys)
+            elif mouse:
+                if mouse != {0} and rep and rep[0] in mouse:
+                    rep = rep[1:]
+                m = decode_mouse(rep)
+                if not m or not m["x"]:
+                    continue
+                d = eng.motion(m["x"])
+                if d:
+                    if cfg["invert"]:
+                        d = -d
+                    cmd = cfg["right_cmd" if d > 0 else "left_cmd"]
+                    out(f"  swipe {'right' if d > 0 else 'left'} -> {cmd}")
+                    try:
+                        procs.append(subprocess.Popen(shlex.split(cmd), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                      stderr=subprocess.DEVNULL, start_new_session=True))
+                    except OSError as e:
+                        out(f"  command failed: {e}")
+    for fd in roles:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    gesture_gone(os.getpid())
+    out("gesture daemon stopped")
+
+
+def gesture_gone(pid):
+    try:
+        if int(open(gesture_pid_path()).read().strip()) == pid:
+            os.unlink(gesture_pid_path())
+    except (OSError, ValueError):
+        pass
+
+
+def cmd_gesture(a):
+    if a.action == "status":
+        pid = gesture_pid()
+        print(f"gesture daemon: running (pid {pid})" if pid else "gesture daemon: not running")
+        print("config:", gesture_config_path())
+        print(json_dump(load_gesture_config()))
+        return
+    if a.action in ("stop", "reload"):
+        ok = gesture_signal("SIGTERM" if a.action == "stop" else "SIGHUP")
+        print((a.action + " sent") if ok else "gesture daemon is not running")
+        return
+    override = {}
+    if a.threshold is not None:
+        override["threshold"] = a.threshold
+    if a.repeat:
+        override["repeat"] = True
+    try:
+        run_gesture(a.node, override, a.debug)
+    except ValueError as e:
+        sys.exit(str(e))
+
+
+def json_dump(v):
+    import json
+    return json.dumps(v, indent=2)
 
 
 # ---------------------------------------------------------------- CLI
@@ -931,7 +1257,14 @@ def main(argv=None):
     s = sub.add_parser("restore"); s.add_argument("file")
     s = sub.add_parser("select-profile"); s.add_argument("n", type=int, choices=(1, 2, 3))
     s = sub.add_parser("watch"); s.add_argument("--seconds", type=float, default=30.0); s.add_argument("--motion", action="store_true", help="also print raw motion reports")
+    s = sub.add_parser("gesture", help="hold a trigger key + swipe -> run a command (e.g. switch workspace)")
+    s.add_argument("action", nargs="?", default="run", choices=("run", "stop", "reload", "status"))
+    s.add_argument("--threshold", type=int, help=f"swipe distance, {GESTURE_MIN}..{GESTURE_MAX} (overrides the config file)")
+    s.add_argument("--repeat", action="store_true", help="keep switching every threshold while the key stays held")
+    s.add_argument("--debug", action="store_true", help="print raw keyboard reports")
     a = p.parse_args(argv)
+    if a.cmd == "gesture":
+        return cmd_gesture(a)
     if a.cmd == "list":
         return cmd_list(a)
     if a.cmd == "watch":

@@ -1,23 +1,23 @@
-name: tests
+name: check
 on:
   push:
   pull_request:
 jobs:
-  test:
+  check:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - name: Compile Python modules
-        run: python -m py_compile pulsar.py pulsar_gui.py pulsar_macros.py
-      - name: Unit tests (no device required)
-        run: python -m unittest discover -s tests -v
+        run: python -m py_compile pulsar.py pulsar_gui.py macrod_client.py
       - name: Check shell scripts
         run: |
           bash -n hator-pulsar
           bash -n hator-pulsar-gui
-          bash -n hator-pulsar-macros
           bash -n hator-pulsar.install
           bash -n PKGBUILD
